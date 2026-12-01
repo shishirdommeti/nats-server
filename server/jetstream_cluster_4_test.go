@@ -13121,3 +13121,69 @@ func TestJetStreamClusterR1StreamWriteErrFailsHealthz(t *testing.T) {
 	require_Equal(t, hs.StatusCode, 503)
 	require_Contains(t, hs.Error, "'$G > TEST'", "stream write error", "mock write error")
 }
+
+func TestJetStreamClusterRemoteUsageUpdateDoesNotBlockRouteReadLoop(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"foo"},
+		Replicas: 3,
+		Storage:  nats.MemoryStorage,
+	})
+	require_NoError(t, err)
+
+	c.waitOnStreamLeader(globalAccountName, "TEST")
+	sl := c.streamLeader(globalAccountName, "TEST")
+
+	_, err = js.Publish("foo", []byte("warmup"))
+	require_NoError(t, err)
+
+	sjs := sl.getJetStream()
+	jsa := sjs.lookupAccount(sl.globalAccount())
+	require_NotNil(t, jsa)
+	checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+		jsa.usageMu.RLock()
+		n := len(jsa.rusage)
+		jsa.usageMu.RUnlock()
+		if n != 2 {
+			return fmt.Errorf("expected 2 remote usage entries, got %d", n)
+		}
+		return nil
+	})
+
+	l := &captureWarnLogger{warn: make(chan string, 32)}
+	sl.SetLogger(l, false, false)
+
+	const hold = 6 * time.Second
+	released := make(chan struct{})
+	sjs.mu.Lock()
+	go func() {
+		time.Sleep(hold)
+		sjs.mu.Unlock()
+		close(released)
+	}()
+
+	time.Sleep(usageTick + 500*time.Millisecond)
+
+	_, pubErr := js.Publish("foo", []byte("during-hold"), nats.AckWait(2*time.Second))
+	<-released
+	time.Sleep(200 * time.Millisecond)
+
+	require_NoError(t, pubErr)
+
+	for {
+		select {
+		case w := <-l.warn:
+			if strings.Contains(w, "$JSC.ARU") && strings.Contains(w, "took too long") {
+				t.Fatalf("unexpected $JSC.ARU slow callback warning: %s", w)
+			}
+		default:
+			return
+		}
+	}
+}

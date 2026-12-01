@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2176,34 +2177,35 @@ func (jsa *jsAccount) remoteUpdateUsage(sub *subscription, c *client, _ *Account
 		return
 	}
 
-	// Capture the meta group before the usage lock so we do not invert lock ordering.
-	meta := jsa.js.getMetaGroup()
 	jsa.usageMu.Lock()
-	defer jsa.usageMu.Unlock()
-
 	rUsage, ok := jsa.rusage[rnode]
 	if !ok {
-		// Once a server has been removed from the meta group, a usage update that
-		// was already in flight must not recreate its remote usage entry. Only do
-		// the membership check for new entries; steady-state updates avoid it.
-		if meta != nil {
-			var current bool
-			for _, peer := range meta.VotingPeerNames() {
-				if peer == rnode {
-					current = true
-					break
-				}
-			}
-			if !current {
+		jsa.usageMu.Unlock()
+
+		// Capture the meta group without usageMu held so we do not invert lock ordering.
+		meta := jsa.js.getMetaGroup()
+		if meta != nil && !slices.Contains(meta.VotingPeerNames(), rnode) {
+			return
+		}
+
+		jsa.usageMu.Lock()
+		rUsage, ok = jsa.rusage[rnode]
+		if !ok {
+			// Once a server has been removed from the meta group, a usage update that
+			// was already in flight must not recreate its remote usage entry. Re-check
+			// membership under usageMu so a concurrent processRemovePeer cannot race.
+			if meta != nil && !slices.Contains(meta.VotingPeerNames(), rnode) {
+				jsa.usageMu.Unlock()
 				return
 			}
+			if jsa.rusage == nil {
+				jsa.rusage = make(map[string]*remoteUsage)
+			}
+			rUsage = &remoteUsage{tiers: make(map[string]*jsaUsage)}
+			jsa.rusage[rnode] = rUsage
 		}
-		if jsa.rusage == nil {
-			jsa.rusage = make(map[string]*remoteUsage)
-		}
-		rUsage = &remoteUsage{tiers: make(map[string]*jsaUsage)}
-		jsa.rusage[rnode] = rUsage
 	}
+	defer jsa.usageMu.Unlock()
 	updateTotal := func(tierName string, memUsed, storeUsed int64) {
 		total, ok := jsa.usage[tierName]
 		if !ok {
